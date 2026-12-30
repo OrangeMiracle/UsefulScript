@@ -1,9 +1,9 @@
 #Requires -Version 7.0
-<# Codex -> Devin/Claude Code/Antigravity. One subdirectory per run.
-   All raw output stays on disk; only a bounded summary reaches Codex. #>
+<# Main agent -> Codex/Devin/Claude Code/Antigravity. One subdirectory per run.
+   All raw output stays on disk; only a bounded summary reaches the main agent. #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory, Position=0)][ValidateSet('devin','claude','agy')][string]$Agent,
+    [Parameter(Mandatory, Position=0)][ValidateSet('codex','devin','claude','agy')][string]$Agent,
     [Parameter(Mandatory, Position=1)][string]$TaskFile,
     [Parameter(Position=2)][string]$ResumeSessionId = ''
 )
@@ -103,6 +103,18 @@ try {
         # Claude CLI reads the task file from stdin; avoid putting large prompts in argv.
         Get-Content -LiteralPath $task -Raw -Encoding utf8 |
             & claude @arguments 'Complete the task specified in standard input.' 1> $stdout 2> $stderr
+    } elseif ($Agent -eq 'codex') {
+        # Sandbox and approval settings come from the user's Codex configuration.
+        $arguments = @('exec')
+        if ($ResumeSessionId) { $arguments += 'resume' }
+        $arguments += @('--json','--output-last-message',(Join-Path $pending 'result.md'))
+        if ($env:DELEGATE_CODEX_MODEL) { $arguments += @('--model',$env:DELEGATE_CODEX_MODEL) }
+        if ($ResumeSessionId) { $arguments += $ResumeSessionId }
+        $oldOutputEncoding = $OutputEncoding
+        $OutputEncoding = [Text.UTF8Encoding]::new($false)
+        Get-Content -LiteralPath $task -Raw -Encoding utf8 |
+            & codex @arguments '-' 1> $stdout 2> $stderr
+        $OutputEncoding = $oldOutputEncoding
     } else {
         # PowerShell versions before 7.4 decode redirected native output as console text.
         [Console]::OutputEncoding = [Text.Encoding]::UTF8
@@ -148,6 +160,28 @@ if ($Agent -eq 'claude') {
         [IO.File]::WriteAllText($resultFile, 'Claude did not return valid JSON. See stdout.log and stderr.log.', [Text.Encoding]::UTF8)
         $agentError = $true
     }
+} elseif ($Agent -eq 'codex') {
+    $completed = $false
+    $failed = $false
+    if (Test-Path -LiteralPath $stdout) {
+        foreach ($line in [IO.File]::ReadLines($stdout, [Text.Encoding]::UTF8)) {
+            try { $event = ConvertFrom-Json -InputObject $line -AsHashtable -NoEnumerate -ErrorAction Stop }
+            catch { continue }
+            if ($event -isnot [System.Collections.IDictionary]) { continue }
+            if ($event['type'] -ceq 'thread.started' -and $event['thread_id'] -is [string] -and $event['thread_id']) {
+                $session = $event['thread_id']; $source = 'codex-json'
+            }
+            if ($event['type'] -ceq 'turn.completed') { $completed = $true }
+            if ($event['type'] -ceq 'turn.failed') { $failed = $true }
+        }
+    }
+    $reply = if (Test-Path -LiteralPath $resultFile) { Get-Content -LiteralPath $resultFile -Raw -Encoding utf8 } else { '' }
+    $reply = Clean-Ansi $reply
+    $agentError = $failed -or -not $completed -or [string]::IsNullOrWhiteSpace($reply)
+    if ([string]::IsNullOrWhiteSpace($reply)) {
+        $reply = 'Codex did not return a final message. See stdout.log and stderr.log.'
+    }
+    [IO.File]::WriteAllText($resultFile, $reply, [Text.Encoding]::UTF8)
 } elseif ($Agent -eq 'agy') {
     $result = $null
     if (Test-Path -LiteralPath $stdout) {
